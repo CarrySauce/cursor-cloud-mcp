@@ -106,7 +106,12 @@ def api_key_type(api_key: str | None) -> Literal["crsr", "grok", "other"] | None
     return "other"
 
 
-def account_view(remote: RemoteAccount, settings: Settings | None = None) -> AccountView:
+def account_view(
+    remote: RemoteAccount,
+    settings: Settings | None = None,
+    *,
+    api_key: str | None = None,
+) -> AccountView:
     view = AccountView(
         api_key_name=remote.apiKeyName,
         created_at=remote.createdAt,
@@ -118,7 +123,8 @@ def account_view(remote: RemoteAccount, settings: Settings | None = None) -> Acc
     )
     if settings is None:
         return view
-    kind = api_key_type(settings.api_key)
+    # HTTP passes the request bearer. Stdio omits it and the process key is used.
+    kind = api_key_type(api_key if api_key is not None else settings.api_key)
     return view.model_copy(
         update={
             "api_key_type": kind,
