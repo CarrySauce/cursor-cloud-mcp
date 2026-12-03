@@ -92,6 +92,9 @@ IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/web
 ENVIRONMENT_NAME_MAX_CHARS = 255
 # GET /v1/environments: the repo filter can be repeated up to 100 times.
 ENVIRONMENT_REPO_FILTER_MAX = 100
+# Streamable HTTP (`cursor-cloud-mcp http`). Loopback unless the operator says otherwise.
+DEFAULT_HTTP_HOST = "127.0.0.1"
+DEFAULT_HTTP_PORT = 8000
 _LOG_LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR"}
 _UNEXPANDED = re.compile(r"^\$\{[^}]*\}$|^\{env:[^}]*\}$")
 _FIXTURE_WITH_KEY = (
@@ -117,6 +120,12 @@ class Settings:
     default_model_error: str | None = None
     # Directory of the local model journal; None disables it.
     state_dir: str | None = None
+    # CURSOR_MCP_HTTP_TOKEN. None when the variable is absent or rejected.
+    http_token: str | None = None
+    http_token_error: str | None = None
+    http_host: str = DEFAULT_HTTP_HOST
+    http_port: int = DEFAULT_HTTP_PORT
+    http_bind_error: str | None = None
 
 
 def load_settings() -> Settings:
@@ -129,6 +138,11 @@ def load_settings() -> Settings:
     raw_level = os.environ.get("CURSOR_MCP_LOG_LEVEL", "INFO").upper()
     log_level = raw_level if raw_level in _LOG_LEVELS else "INFO"
     default_model, model_error = parse_default_model(os.environ.get("CURSOR_MCP_DEFAULT_MODEL"))
+    http_token, http_token_error = _interpret_http_token(os.environ.get("CURSOR_MCP_HTTP_TOKEN"))
+    http_host, http_port, http_bind_error = _http_bind(
+        os.environ.get("CURSOR_MCP_HTTP_HOST"),
+        os.environ.get("CURSOR_MCP_HTTP_PORT"),
+    )
     return Settings(
         api_key=api_key,
         allow_writes=os.environ.get("CURSOR_MCP_ALLOW_WRITES", "0") == "1",
@@ -140,6 +154,11 @@ def load_settings() -> Settings:
         default_model=default_model,
         default_model_error=model_error,
         state_dir=_state_dir(os.environ.get("CURSOR_MCP_STATE_DIR"), fixture=fixture),
+        http_token=http_token,
+        http_token_error=http_token_error,
+        http_host=http_host,
+        http_port=http_port,
+        http_bind_error=http_bind_error,
     )
 
 
@@ -187,9 +206,52 @@ def _interpret_key(raw: str | None) -> tuple[str | None, str | None]:
     value = raw.strip()
     if value == "":
         return None, "CURSOR_API_KEY is empty."
-    if _UNEXPANDED.match(value) or "${" in value or "{env:" in value:
+    if _unexpanded(value):
         return None, "CURSOR_API_KEY is not interpolated. The server does not load a .env file."
     return value, None
+
+
+def _interpret_http_token(raw: str | None) -> tuple[str | None, str | None]:
+    """Bearer token for the HTTP entrypoint. Absence is reported by that entrypoint, not here."""
+    if raw is None:
+        return None, None
+    value = raw.strip()
+    if value == "":
+        return None, "CURSOR_MCP_HTTP_TOKEN is empty."
+    if _unexpanded(value):
+        return None, "CURSOR_MCP_HTTP_TOKEN is not interpolated. The server does not load a .env file."
+    # One header field: printable ASCII, no spaces, so it can be a Bearer credential.
+    if not value.isascii() or any(ord(char) < 33 or ord(char) > 126 for char in value):
+        return None, "CURSOR_MCP_HTTP_TOKEN must be one line of printable ASCII with no spaces."
+    return value, None
+
+
+def _http_bind(raw_host: str | None, raw_port: str | None) -> tuple[str, int, str | None]:
+    errors: list[str] = []
+    host = DEFAULT_HTTP_HOST
+    if raw_host is not None:
+        stripped = raw_host.strip()
+        if stripped == "":
+            errors.append("CURSOR_MCP_HTTP_HOST is empty.")
+        elif any(char.isspace() for char in stripped):
+            errors.append("CURSOR_MCP_HTTP_HOST must not contain whitespace.")
+        else:
+            host = stripped
+    port = DEFAULT_HTTP_PORT
+    if raw_port is not None and raw_port.strip() != "":
+        try:
+            parsed = int(raw_port.strip())
+        except ValueError:
+            parsed = 0
+        if 1 <= parsed <= 65535:
+            port = parsed
+        else:
+            errors.append("CURSOR_MCP_HTTP_PORT must be an integer from 1 to 65535.")
+    return host, port, " ".join(errors) or None
+
+
+def _unexpanded(value: str) -> bool:
+    return _UNEXPANDED.match(value) is not None or "${" in value or "{env:" in value
 
 # Cancellation is asynchronous: re-read the run this many times, this far apart.
 CANCEL_REREADS = 4

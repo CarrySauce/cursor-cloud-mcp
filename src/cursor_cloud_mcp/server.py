@@ -754,6 +754,8 @@ def _secrets(settings: Settings) -> tuple[str, ...]:
     found: list[str] = []
     if settings.api_key:
         found.append(settings.api_key)
+    if settings.http_token:
+        found.append(settings.http_token)
     for name in sorted(settings.forward_env):
         value = os.environ.get(name)
         if value:
