@@ -177,7 +177,7 @@ From a development checkout the command is `uv run cursor-cloud-mcp http`. The p
 }
 ```
 
-`<token>` is that variable's value, stored in the client, not written into this repository. `POST` is the JSON-RPC channel. A handshake-era session (protocol `2025-11-25` and earlier) also sends `GET` to the same URL with `Accept: text/event-stream` for server-initiated messages. Protocol `2026-07-28` keeps SSE on the `POST` when a response must stream.
+`<token>` is that variable's value, stored in the client, not written into this repository. `POST` is the JSON-RPC channel. A handshake-era session (protocol `2025-11-25` and earlier) also sends `GET` to the same URL with `Accept: text/event-stream` for server-initiated messages. Protocol `2026-07-28` keeps SSE on the `POST` when a response must stream. Omit `Origin`, or send `http://localhost`, `http://127.0.0.1`, or `http://[::1]` (any port, `https` included). Any other `Origin` is HTTP 403 and opens no session. A reverse proxy may keep its public `Host`; that header is not limited to loopback.
 
 A missing or different bearer token gets HTTP 401 and `{"error":"unauthorized","message":"Bearer token is missing or rejected."}`. The response and the logs do not include the presented credential or the configured token, and no session is opened. Binding `CURSOR_MCP_HTTP_HOST` beyond loopback lets other machines connect: anyone who can reach the port and the token can call the tools, including paid ones when writes are enabled.
 

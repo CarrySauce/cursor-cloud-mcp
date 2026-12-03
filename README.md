@@ -72,7 +72,7 @@ A client sends `Authorization: Bearer <token>` on every request, with `<token>` 
 }
 ```
 
-The client timeout stays at least 100 seconds, as for stdio. Setting `CURSOR_MCP_HTTP_HOST` beyond loopback accepts connections from other machines: anyone who can reach the port and the token can call the tools, including paid ones when writes are enabled.
+The client timeout stays at least 100 seconds, as for stdio. A request may omit `Origin`. `http://localhost`, `http://127.0.0.1`, and `http://[::1]` (and `https` on those hosts), with or without a port, are accepted. Any other `Origin` is refused with HTTP 403 before a session is opened. The `Host` header is not limited to loopback, so a reverse proxy can keep the public name. Setting `CURSOR_MCP_HTTP_HOST` beyond loopback accepts connections from other machines: anyone who can reach the port and the token can call the tools, including paid ones when writes are enabled.
 
 Without the token the process exits before it listens and names `CURSOR_MCP_HTTP_TOKEN` on stderr. A request with a missing or different token gets HTTP 401 and `{"error":"unauthorized","message":"Bearer token is missing or rejected."}`. The body and the logs do not contain the presented credential or the configured token, and no MCP session is opened.
 

@@ -11,8 +11,10 @@ import hashlib
 import hmac
 import logging
 from typing import Any
+from urllib.parse import urlsplit
 
 import uvicorn
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp, Receive, Scope, Send
 from uvicorn.config import LOGGING_CONFIG
 from uvicorn.logging import AccessFormatter, DefaultFormatter
@@ -29,6 +31,10 @@ logger = logging.getLogger(__name__)
 HTTP_MCP_PATH = "/mcp"
 
 _UNAUTHORIZED = b'{"error":"unauthorized","message":"Bearer token is missing or rejected."}'
+_FORBIDDEN_ORIGIN = b'{"error":"forbidden","message":"Origin is not allowed."}'
+# Loopback names a browser or a local client puts in Origin. [::1] is the IPv6 form of 127.0.0.1.
+_LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+_LOOPBACK_SCHEMES = ("http", "https")
 
 
 class RedactingUvicornDefault(DefaultFormatter):
@@ -62,6 +68,11 @@ class BearerTokenMiddleware:
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+        if not _origin_allowed(scope):
+            # The raw Origin is not logged: a caller can put anything in that header.
+            logger.info("http_origin_rejected method=%s path=%s", scope.get("method", ""), scope.get("path", ""))
+            await _forbidden_origin(send)
             return
         if not _authorization_matches(scope, self._token):
             # Path only: the query string is where a caller might have placed the credential.
@@ -101,8 +112,24 @@ def run_http() -> None:
 def _http_app(settings: Settings, token: str) -> BearerTokenMiddleware:
     server = build_server(settings)
     # SDK Streamable HTTP app: POST, GET SSE on handshake-era sessions, DELETE to end one.
-    app = server.streamable_http_app(streamable_http_path=HTTP_MCP_PATH, host=settings.http_host)
+    # Origin policy is this process's. The SDK host allow-list would refuse a tunnel Host.
+    app = server.streamable_http_app(
+        streamable_http_path=HTTP_MCP_PATH,
+        host=settings.http_host,
+        transport_security=_transport_security(),
+    )
     return BearerTokenMiddleware(app, token)
+
+
+def _transport_security() -> TransportSecuritySettings:
+    """Leave the SDK host allow-list off. Origin is enforced in :func:`_origin_allowed`.
+
+    The SDK list is only ``http://localhost:*``, so it rejects ``http://localhost`` and
+    ``http://127.0.0.1``. It also rejects a tunnel that preserves the public Host
+    (``ds-proxy.plex.pet`` on the existing cloudflared forward). A missing Origin stays
+    allowed. Every other Origin is refused before a session is opened.
+    """
+    return TransportSecuritySettings(enable_dns_rebinding_protection=False)
 
 
 def _listen_error(settings: Settings) -> str | None:
@@ -158,6 +185,38 @@ def _stderr_log_config() -> dict[str, Any]:
     return config
 
 
+def _origin_allowed(scope: Scope) -> bool:
+    """True when Origin is absent or is loopback http(s) on any port.
+
+    ``http://localhost`` and ``http://127.0.0.1`` have no explicit port; the SDK's
+    ``:*`` pattern does not match those. A repeated Origin header is refused.
+    """
+    values = [value for name, value in scope.get("headers", ()) if name == b"origin"]
+    if not values:
+        return True
+    if len(values) != 1:
+        return False
+    return _loopback_origin(values[0].decode("latin-1"))
+
+
+def _loopback_origin(value: str) -> bool:
+    if value == "" or any(char.isspace() for char in value):
+        return value == ""
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in _LOOPBACK_SCHEMES:
+        return False
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in ("",):
+        return False
+    host = parsed.hostname
+    if host not in _LOOPBACK_HOSTS:
+        return False
+    return port is None or 1 <= port <= 65535
+
+
 def _authorization_matches(scope: Scope, expected: str) -> bool:
     presented = _single_bearer(scope)
     if presented is None:
@@ -202,3 +261,18 @@ async def _unauthorized(send: Send) -> None:
         }
     )
     await send({"type": "http.response.body", "body": _UNAUTHORIZED})
+
+
+async def _forbidden_origin(send: Send) -> None:
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 403,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(_FORBIDDEN_ORIGIN)).encode("ascii")),
+                (b"cache-control", b"no-store"),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": _FORBIDDEN_ORIGIN})

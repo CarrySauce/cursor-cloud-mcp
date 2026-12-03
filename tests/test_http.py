@@ -17,7 +17,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
 
 from cursor_cloud_mcp.config import DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, load_settings
-from cursor_cloud_mcp.http_server import HTTP_MCP_PATH, _authorization_matches
+from cursor_cloud_mcp.http_server import HTTP_MCP_PATH, _authorization_matches, _loopback_origin, _origin_allowed
 from cursor_cloud_mcp.server import _secrets
 
 _TOKEN = "ccm-http-token-7f3a9c"
@@ -192,6 +192,29 @@ def test_http_token_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _TOKEN not in refused.http_bind_error
 
 
+def test_loopback_origins_any_port_and_a_missing_origin() -> None:
+    assert _origin_allowed({"headers": []}) is True
+    assert _origin_allowed({"headers": [(b"origin", b"")]}) is True
+    assert _loopback_origin("http://localhost") is True
+    assert _loopback_origin("http://127.0.0.1") is True
+    assert _loopback_origin("http://localhost:5173") is True
+    assert _loopback_origin("http://127.0.0.1:65535") is True
+    assert _loopback_origin("http://[::1]") is True
+    assert _loopback_origin("http://[::1]:8080") is True
+    assert _loopback_origin("https://localhost") is True
+    assert _loopback_origin("https://127.0.0.1:443") is True
+    assert _loopback_origin("http://evil.example") is False
+    assert _loopback_origin("https://evil.example") is False
+    assert _loopback_origin("http://localhost.evil.com") is False
+    assert _loopback_origin("http://127.0.0.1.evil.com") is False
+    assert _loopback_origin("http://user:pass@localhost") is False
+    assert _loopback_origin("ftp://localhost") is False
+    assert _loopback_origin("http://localhost:0") is False
+    assert _loopback_origin("null") is False
+    repeated = {"headers": [(b"origin", b"http://localhost"), (b"origin", b"http://localhost")]}
+    assert _origin_allowed(repeated) is False
+
+
 def test_bearer_matcher_rejects_missing_wrong_and_repeated_headers() -> None:
     assert _authorization_matches(_scope(), _TOKEN) is False
     assert _authorization_matches(_scope(b"Bearer " + _TOKEN.encode()), _TOKEN) is True
@@ -290,6 +313,63 @@ def test_missing_and_wrong_bearer_are_rejected(http_server: RunningHTTP) -> None
     assert "[redacted]" in stderr
 
 
+def test_loopback_and_missing_origins_reach_the_server(http_server: RunningHTTP) -> None:
+    accepted = (
+        None,
+        "http://localhost",
+        "http://127.0.0.1",
+        "http://localhost:5173",
+        "http://127.0.0.1:9",
+        "http://[::1]",
+        "http://[::1]:8080",
+        "https://localhost",
+        "https://127.0.0.1:8443",
+    )
+    with httpx.Client(timeout=10) as client:
+        for origin in accepted:
+            headers = _mcp_headers(http_server.token)
+            if origin is not None:
+                headers["Origin"] = origin
+            opened = client.post(http_server.url, headers=headers, json=_INIT)
+            assert opened.status_code == 200, (origin, opened.status_code, opened.text)
+            assert opened.headers.get("mcp-session-id")
+            assert http_server.token not in opened.text
+        host_headers = _mcp_headers(http_server.token)
+        host_headers["Host"] = "localhost"
+        host_headers["Origin"] = "http://localhost"
+        by_name = client.post(http_server.url, headers=host_headers, json=_INIT)
+        assert by_name.status_code == 200, by_name.text
+        # A reverse proxy keeps the public Host and sends no Origin.
+        tunneled = _mcp_headers(http_server.token)
+        tunneled["Host"] = "ds-proxy.plex.pet"
+        forwarded = client.post(http_server.url, headers=tunneled, json=_INIT)
+        assert forwarded.status_code == 200, forwarded.text
+        assert http_server.token not in forwarded.text
+
+
+def test_other_origins_are_rejected(http_server: RunningHTTP) -> None:
+    rejected = (
+        "http://evil.example",
+        "https://evil.example",
+        "http://localhost.evil.com",
+        "http://127.0.0.1.evil.com",
+        "http://localhost:0",
+        "null",
+    )
+    with httpx.Client(timeout=5) as client:
+        for origin in rejected:
+            headers = _mcp_headers(http_server.token)
+            headers["Origin"] = origin
+            response = client.post(http_server.url, headers=headers, json=_INIT)
+            assert response.status_code == 403, (origin, response.status_code, response.text)
+            assert response.json() == {"error": "forbidden", "message": "Origin is not allowed."}
+            assert http_server.token not in response.text
+            assert origin not in response.text
+        anonymous = client.post(http_server.url, headers={"Origin": "http://evil.example"}, json=_INIT)
+        assert anonymous.status_code == 403
+        assert _TOKEN not in anonymous.text
+
+
 def test_handshake_get_opens_an_sse_stream(http_server: RunningHTTP) -> None:
     headers = {
         "Authorization": f"Bearer {http_server.token}",
@@ -348,6 +428,14 @@ async def test_http_client_drives_the_same_tools(http_server: RunningHTTP) -> No
             assert len(listed.tools) == 21
             account = await legacy.call_tool("cursor_get_account", {})
             assert account.is_error is False
+
+
+def _mcp_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
 
 
 def _assert_unauthorized(response: httpx.Response, presented: str | None) -> None:
