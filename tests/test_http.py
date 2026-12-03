@@ -15,9 +15,10 @@ import pytest
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared._httpx_utils import create_mcp_http_client
+from starlette.testclient import TestClient
 
-from cursor_cloud_mcp.config import DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, load_settings
-from cursor_cloud_mcp.http_server import HTTP_MCP_PATH, _authorization_matches, _loopback_origin, _origin_allowed
+from cursor_cloud_mcp.config import DEFAULT_HTTP_HOST, DEFAULT_HTTP_PORT, Settings, load_settings
+from cursor_cloud_mcp.http_server import HTTP_MCP_PATH, _loopback_origin, _origin_allowed, _single_bearer, http_app
 from cursor_cloud_mcp.server import _secrets
 
 _TOKEN = "ccm-http-token-7f3a9c"
@@ -95,7 +96,6 @@ def http_server(tmp_path_factory: pytest.TempPathFactory) -> Iterator[RunningHTT
         env=_env(
             CURSOR_MCP_FIXTURE="1",
             CURSOR_MCP_ALLOW_WRITES="0",
-            CURSOR_MCP_HTTP_TOKEN=_TOKEN,
             CURSOR_MCP_HTTP_HOST="127.0.0.1",
             CURSOR_MCP_HTTP_PORT=str(port),
             CURSOR_MCP_LOG_LEVEL="INFO",
@@ -215,36 +215,53 @@ def test_loopback_origins_any_port_and_a_missing_origin() -> None:
     assert _origin_allowed(repeated) is False
 
 
-def test_bearer_matcher_rejects_missing_wrong_and_repeated_headers() -> None:
-    assert _authorization_matches(_scope(), _TOKEN) is False
-    assert _authorization_matches(_scope(b"Bearer " + _TOKEN.encode()), _TOKEN) is True
-    assert _authorization_matches(_scope(b"bearer " + _TOKEN.encode()), _TOKEN) is True
-    assert _authorization_matches(_scope(b"Bearer  " + _TOKEN.encode()), _TOKEN) is True
-    assert _authorization_matches(_scope(b"Bearer " + _WRONG.encode()), _TOKEN) is False
-    assert _authorization_matches(_scope(b"Basic " + _TOKEN.encode()), _TOKEN) is False
-    assert _authorization_matches(_scope(b"Bearer " + _TOKEN.encode() + b" extra"), _TOKEN) is False
+def test_bearer_parser_accepts_one_credential_and_rejects_a_missing_one() -> None:
+    assert _single_bearer(_scope()) is None
+    assert _single_bearer(_scope(b"Bearer " + _TOKEN.encode())) == _TOKEN
+    assert _single_bearer(_scope(b"bearer " + _TOKEN.encode())) == _TOKEN
+    assert _single_bearer(_scope(b"Bearer  " + _TOKEN.encode())) == _TOKEN
+    assert _single_bearer(_scope(b"Bearer " + _WRONG.encode())) == _WRONG
+    assert _single_bearer(_scope(b"Basic " + _TOKEN.encode())) is None
+    assert _single_bearer(_scope(b"Bearer " + _TOKEN.encode() + b" extra")) is None
     repeated = _scope(b"Bearer " + _TOKEN.encode(), b"Bearer " + _TOKEN.encode())
-    assert _authorization_matches(repeated, _TOKEN) is False
+    assert _single_bearer(repeated) is None
 
 
-def test_http_refuses_to_listen_without_a_usable_token(tmp_path: Path) -> None:
-    missing = _run(tmp_path, "http", CURSOR_MCP_FIXTURE="1")
-    assert missing.returncode == 1
-    assert missing.stdout == ""
-    assert "CURSOR_MCP_HTTP_TOKEN is not set" in missing.stderr
-    assert "jsonrpc" not in missing.stdout
+def test_http_listens_without_a_host_key(tmp_path: Path) -> None:
+    port = _free_port()
+    stdout_path = tmp_path / "stdout.txt"
+    stderr_path = tmp_path / "stderr.txt"
+    stdout = stdout_path.open("wb")
+    stderr = stderr_path.open("wb")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "cursor_cloud_mcp", "http"],
+        cwd=tmp_path,
+        env=_env(
+            CURSOR_MCP_FIXTURE="1",
+            CURSOR_MCP_HTTP_HOST="127.0.0.1",
+            CURSOR_MCP_HTTP_PORT=str(port),
+            CURSOR_MCP_HTTP_TOKEN="",
+        ),
+        stdin=subprocess.DEVNULL,
+        stdout=stdout,
+        stderr=stderr,
+    )
+    stdout.close()
+    stderr.close()
+    try:
+        _wait_until_listening(port, proc, stderr_path)
+        response = httpx.post(f"http://127.0.0.1:{port}{HTTP_MCP_PATH}", json=_INIT, timeout=5)
+        assert response.status_code == 401
+        assert response.json()["message"] == "Bearer token is missing."
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
+    assert _TOKEN not in stderr_path.read_text(encoding="utf-8", errors="replace")
+    assert stdout_path.read_text(encoding="utf-8", errors="replace") == ""
 
-    empty = _run(tmp_path, "http", CURSOR_MCP_FIXTURE="1", CURSOR_MCP_HTTP_TOKEN="")
-    assert empty.returncode == 1
-    assert empty.stdout == ""
-    assert "empty" in empty.stderr
 
-    literal = _run(tmp_path, "http", CURSOR_MCP_FIXTURE="1", CURSOR_MCP_HTTP_TOKEN="${CURSOR_MCP_HTTP_TOKEN}")
-    assert literal.returncode == 1
-    assert literal.stdout == ""
-    assert "interpolated" in literal.stderr
-    assert "${" not in literal.stderr
-
+def test_http_refuses_a_bad_bind(tmp_path: Path) -> None:
     bad_port = _run(
         tmp_path,
         "http",
@@ -301,16 +318,22 @@ def test_missing_and_wrong_bearer_are_rejected(http_server: RunningHTTP) -> None
         for method in ("GET", "POST", "DELETE"):
             response = client.request(method, http_server.url)
             _assert_unauthorized(response, presented=None)
-        wrong = client.post(http_server.url, headers={"Authorization": f"Bearer {_WRONG}"}, json=_INIT)
-        _assert_unauthorized(wrong, presented=_WRONG)
         basic = client.post(http_server.url, headers={"Authorization": f"Basic {_TOKEN}"})
         _assert_unauthorized(basic, presented=_TOKEN)
-        # A credential in the query string is not accepted, and the access log must mask it.
+        # A different bearer is a different Cursor key, not a rejected host secret.
+        other = client.post(
+            http_server.url,
+            headers={**_mcp_headers(_WRONG)},
+            json=_INIT,
+        )
+        assert other.status_code == 200, other.text
+        assert _WRONG not in other.text
+        # A credential in the query string is not a bearer, and the access log drops the query.
         leaked = client.post(f"{http_server.url}?access_token={_TOKEN}")
         _assert_unauthorized(leaked, presented=None)
     stderr = http_server.stderr_path.read_text(encoding="utf-8", errors="replace")
     assert _TOKEN not in stderr
-    assert "[redacted]" in stderr
+    assert _WRONG not in stderr
 
 
 def test_loopback_and_missing_origins_reach_the_server(http_server: RunningHTTP) -> None:
@@ -430,6 +453,78 @@ async def test_http_client_drives_the_same_tools(http_server: RunningHTTP) -> No
             assert account.is_error is False
 
 
+def test_each_request_bearer_is_the_upstream_key_not_the_process_key() -> None:
+    process_key = "process-key-not-sent-upstream"
+    first = "crsr_request-key-aaaa"
+    second = "grok_request-key-bbbb"
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("authorization", ""))
+        if request.url.path == "/v1/me":
+            return httpx.Response(200, json={"apiKeyName": "demo", "createdAt": "2026-09-30T00:00:00Z"})
+        return httpx.Response(404, json={"error": {"code": "not_found", "message": "no"}})
+
+    settings = Settings(
+        api_key=process_key,
+        allow_writes=False,
+        log_level="WARNING",
+        fixture=False,
+        config_error=None,
+    )
+    app = http_app(settings, transport=httpx.MockTransport(handler))
+    with TestClient(app) as client:
+        opened = client.post(HTTP_MCP_PATH, headers=_mcp_headers(first), json=_INIT)
+        assert opened.status_code == 200, opened.text
+        session = opened.headers["mcp-session-id"]
+        assert first not in opened.text
+        assert process_key not in opened.text
+        initialized = {
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+        }
+        noted = client.post(
+            HTTP_MCP_PATH,
+            headers={**_mcp_headers(first), "mcp-session-id": session},
+            json=initialized,
+        )
+        assert noted.status_code in {200, 202}, noted.text
+        call = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "cursor_get_account", "arguments": {}},
+        }
+        first_call = client.post(
+            HTTP_MCP_PATH,
+            headers={**_mcp_headers(first), "mcp-session-id": session, "mcp-protocol-version": "2025-11-25"},
+            json=call,
+        )
+        assert first_call.status_code == 200, first_call.text
+        assert first not in first_call.text
+        assert process_key not in first_call.text
+        assert "crsr" in first_call.text
+        second_open = client.post(HTTP_MCP_PATH, headers=_mcp_headers(second), json=_INIT)
+        assert second_open.status_code == 200, second_open.text
+        second_session = second_open.headers["mcp-session-id"]
+        client.post(
+            HTTP_MCP_PATH,
+            headers={**_mcp_headers(second), "mcp-session-id": second_session},
+            json=initialized,
+        )
+        second_call = client.post(
+            HTTP_MCP_PATH,
+            headers={**_mcp_headers(second), "mcp-session-id": second_session, "mcp-protocol-version": "2025-11-25"},
+            json=call,
+        )
+        assert second_call.status_code == 200, second_call.text
+        assert second not in second_call.text
+        assert "grok" in second_call.text
+    assert seen == [f"Bearer {first}", f"Bearer {second}"]
+    assert process_key not in seen
+    assert all(process_key not in item for item in seen)
+
+
 def _mcp_headers(token: str) -> dict[str, str]:
     return {
         "Authorization": f"Bearer {token}",
@@ -444,7 +539,7 @@ def _assert_unauthorized(response: httpx.Response, presented: str | None) -> Non
     assert response.headers["content-type"].startswith("application/json")
     assert response.json() == {
         "error": "unauthorized",
-        "message": "Bearer token is missing or rejected.",
+        "message": "Bearer token is missing.",
     }
     body = response.text
     assert _TOKEN not in body

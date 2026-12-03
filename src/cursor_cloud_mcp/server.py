@@ -5,9 +5,10 @@ import logging
 import os
 import sys
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Annotated, Literal, Never, TypeVar
 
 import httpx
@@ -174,11 +175,50 @@ _DELETE = ToolAnnotations(
 _Fn = TypeVar("_Fn", bound=Callable[..., Awaitable[object]])
 
 
+# Headers of the HTTP request whose tool call is running. None on stdio.
+_request_headers: ContextVar[Mapping[str, str] | None] = ContextVar("cursor_cloud_mcp_http_headers", default=None)
+
+
 @dataclass
 class AppContext:
     settings: Settings
     client: CursorCloudClient | None
     journal: ModelJournal
+    api_transport: httpx.AsyncBaseTransport | None = None
+    download_transport: httpx.AsyncBaseTransport | None = None
+    # Keyed by the request bearer. Not part of repr: the key is the credential.
+    request_clients: dict[str, CursorCloudClient] = field(default_factory=dict, repr=False)
+    _clients_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+
+    async def open_bearer_client(self) -> CursorCloudClient:
+        """Cursor client whose key is this request's bearer. Isolated from the process key."""
+        from cursor_cloud_mcp.http_server import bearer_from_headers
+
+        headers = _request_headers.get()
+        key = bearer_from_headers(headers) if headers is not None else None
+        if key is None:
+            raise failure(
+                ErrorCode.CONFIGURATION_MISSING,
+                "Authorization bearer is absent. HTTP mode reads the Cursor key from that header.",
+            )
+        if self.settings.fixture and self.settings.api_key is not None:
+            raise failure(
+                ErrorCode.CONFIGURATION_MISSING,
+                self.settings.config_error or "CURSOR_MCP_FIXTURE=1 cannot be combined with CURSOR_API_KEY.",
+            )
+        async with self._clients_lock:
+            existing = self.request_clients.get(key)
+            if existing is not None:
+                return existing
+            transport = self.api_transport
+            download = self.download_transport
+            if self.settings.fixture:
+                transport = transport or FixtureTransport()
+                download = download or transport
+            client = CursorCloudClient(api_key=key, transport=transport, download_transport=download)
+            await client.open()
+            self.request_clients[key] = client
+            return client
 
 
 def build_server(
@@ -200,22 +240,32 @@ def build_server(
     @asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[AppContext]:
         client: CursorCloudClient | None = None
+        chosen = transport
+        download = download_transport
+        if settings.fixture:
+            # Simulated mode must never open a connection, downloads included.
+            chosen = chosen or FixtureTransport()
+            download = download or chosen
+        app_context = AppContext(
+            settings=settings,
+            client=None,
+            journal=ModelJournal(settings.state_dir),
+            api_transport=chosen,
+            download_transport=download,
+        )
         if settings.config_error is None and (settings.fixture or settings.api_key is not None):
-            chosen = transport
-            download = download_transport
-            if settings.fixture:
-                # Simulated mode must never open a connection, downloads included.
-                chosen = chosen or FixtureTransport()
-                download = download or chosen
             client = CursorCloudClient(
                 api_key=settings.api_key,
                 transport=chosen,
                 download_transport=download,
             )
             await client.open()
+            app_context.client = client
         try:
-            yield AppContext(settings=settings, client=client, journal=ModelJournal(settings.state_dir))
+            yield app_context
         finally:
+            for extra in list(app_context.request_clients.values()):
+                await extra.aclose()
             if client is not None:
                 await client.aclose()
 
@@ -774,8 +824,11 @@ async def _run[V](
     """Run a tool within an absolute budget. Logs the actual outcome, never a body."""
     started = time.perf_counter()
     outcome = "unexpected"
+    header_token = _request_headers.set(ctx.headers)
     try:
         app = _app(ctx)
+        if ctx.headers is not None:
+            await app.open_bearer_client()
         if mutation:
             _require_writes(app)
         with budget.tool_budget(budget_seconds):
@@ -793,6 +846,7 @@ async def _run[V](
         outcome = f"unexpected:{type(exc).__name__}"
         raise
     finally:
+        _request_headers.reset(header_token)
         duration_ms = int((time.perf_counter() - started) * 1000)
         logger.info("tool=%s outcome=%s duration_ms=%d", name, outcome, duration_ms)
 
@@ -825,6 +879,24 @@ def _require_writes(app: AppContext) -> None:
 
 
 def _client(app: AppContext) -> CursorCloudClient:
+    """Process key on stdio. On HTTP, the request bearer, never ``CURSOR_API_KEY``."""
+    headers = _request_headers.get()
+    if headers is not None:
+        from cursor_cloud_mcp.http_server import bearer_from_headers
+
+        if app.settings.fixture and app.settings.api_key is not None:
+            raise failure(
+                ErrorCode.CONFIGURATION_MISSING,
+                app.settings.config_error or "CURSOR_MCP_FIXTURE=1 cannot be combined with CURSOR_API_KEY.",
+            )
+        key = bearer_from_headers(headers)
+        client = app.request_clients.get(key) if key is not None else None
+        if client is None:
+            raise failure(
+                ErrorCode.CONFIGURATION_MISSING,
+                "Authorization bearer is absent. HTTP mode reads the Cursor key from that header.",
+            )
+        return client
     if app.settings.config_error:
         raise failure(ErrorCode.CONFIGURATION_MISSING, app.settings.config_error)
     if app.client is None:
@@ -835,8 +907,17 @@ def _client(app: AppContext) -> CursorCloudClient:
     return app.client
 
 
+def _account_key(app: AppContext) -> str | None:
+    headers = _request_headers.get()
+    if headers is None:
+        return app.settings.api_key
+    from cursor_cloud_mcp.http_server import bearer_from_headers
+
+    return bearer_from_headers(headers)
+
+
 async def _account(app: AppContext) -> AccountView:
-    return account_view(await _client(app).get_account(), app.settings)
+    return account_view(await _client(app).get_account(), app.settings, api_key=_account_key(app))
 
 
 async def _models(app: AppContext, model_id: str | None, brief: bool, query: str | None) -> ModelListView:

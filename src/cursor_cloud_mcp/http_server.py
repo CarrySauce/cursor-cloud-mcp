@@ -1,15 +1,15 @@
-"""MCP Streamable HTTP transport, protected by a bearer token.
+"""MCP Streamable HTTP transport.
 
-``cursor-cloud-mcp`` with no arguments stays on stdio. ``cursor-cloud-mcp http``
-listens here. The legacy SSE-only transport (``/sse`` plus ``/messages/``) is not served.
+``cursor-cloud-mcp`` with no arguments stays on stdio and uses ``CURSOR_API_KEY``.
+``cursor-cloud-mcp http`` listens here. The legacy SSE-only transport is not served.
 
-The token is ``CURSOR_MCP_HTTP_TOKEN``. A static bearer is not an OAuth authorization
-server, so this does not advertise OAuth metadata or accept a token from the query string.
+Each HTTP request's ``Authorization: Bearer`` value is the Cursor API key for the
+upstream calls that request makes. The host does not need ``CURSOR_API_KEY`` or
+``CURSOR_MCP_HTTP_TOKEN``. A missing bearer is rejected. The value is not logged.
 """
 
-import hashlib
-import hmac
 import logging
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 # with 405 and carries SSE on the POST when a response must stream.
 HTTP_MCP_PATH = "/mcp"
 
-_UNAUTHORIZED = b'{"error":"unauthorized","message":"Bearer token is missing or rejected."}'
+_UNAUTHORIZED = b'{"error":"unauthorized","message":"Bearer token is missing."}'
 _FORBIDDEN_ORIGIN = b'{"error":"forbidden","message":"Origin is not allowed."}'
 # Loopback names a browser or a local client puts in Origin. [::1] is the IPv6 form of 127.0.0.1.
 _LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
@@ -48,22 +48,26 @@ class RedactingUvicornDefault(DefaultFormatter):
 
 
 class RedactingUvicornAccess(AccessFormatter):
-    """Access lines go to stderr, with the same redaction as the rest of the process."""
+    """Access lines go to stderr. The query string is dropped so a credential there is not logged."""
 
     def format(self, record: logging.LogRecord) -> str:
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 5 and isinstance(args[2], str) and "?" in args[2]:
+            path, _query, _rest = args[2].partition("?")
+            record.args = (args[0], args[1], path, *args[3:])
         return redaction.redact(super().format(record))
 
 
 class BearerTokenMiddleware:
-    """Reject every HTTP request whose bearer token does not match the configured one.
+    """Require a bearer on every HTTP request and mask it before the MCP app runs.
 
-    The check runs before the MCP application, so a rejected request never opens a
-    session. The presented credential is not logged and is not copied into the response.
+    The value is the Cursor API key for that request. It is not compared to a
+    host secret, not logged, and not copied into the response. A missing bearer
+    never opens a session.
     """
 
-    def __init__(self, app: ASGIApp, token: str) -> None:
+    def __init__(self, app: ASGIApp) -> None:
         self.app = app
-        self._token = token
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -74,22 +78,23 @@ class BearerTokenMiddleware:
             logger.info("http_origin_rejected method=%s path=%s", scope.get("method", ""), scope.get("path", ""))
             await _forbidden_origin(send)
             return
-        if not _authorization_matches(scope, self._token):
+        presented = _single_bearer(scope)
+        if presented is None:
             # Path only: the query string is where a caller might have placed the credential.
             logger.info("http_auth_rejected method=%s path=%s", scope.get("method", ""), scope.get("path", ""))
             await _unauthorized(send)
             return
+        redaction.register(presented)
         await self.app(scope, receive, send)
 
 
 def run_http() -> None:
-    """Listen for Streamable HTTP. Writes nothing to stdout. Refuses to listen without a token."""
+    """Listen for Streamable HTTP. Writes nothing to stdout. Does not require a host key."""
     settings = load_settings()
     _configure_logging(settings)
-    token = settings.http_token
-    problem = _listen_error(settings)
-    if problem is not None or token is None:
-        logger.error("%s", problem or "CURSOR_MCP_HTTP_TOKEN is not set.")
+    problem = settings.http_bind_error
+    if problem is not None:
+        logger.error("%s", problem)
         raise SystemExit(1)
     logger.info(
         "streamable_http_listen host=%s port=%s path=%s",
@@ -98,7 +103,7 @@ def run_http() -> None:
         HTTP_MCP_PATH,
     )
     config = uvicorn.Config(
-        _http_app(settings, token),
+        http_app(settings),
         host=settings.http_host,
         port=settings.http_port,
         log_level=settings.log_level.lower(),
@@ -109,8 +114,14 @@ def run_http() -> None:
     uvicorn.Server(config).run()
 
 
-def _http_app(settings: Settings, token: str) -> BearerTokenMiddleware:
-    server = build_server(settings)
+def http_app(
+    settings: Settings,
+    *,
+    transport: Any = None,
+    download_transport: Any = None,
+) -> BearerTokenMiddleware:
+    """ASGI app. ``transport`` is for tests; a request's bearer is the Cursor key."""
+    server = build_server(settings, transport=transport, download_transport=download_transport)
     # SDK Streamable HTTP app: POST, GET SSE on handshake-era sessions, DELETE to end one.
     # Origin policy is this process's. The SDK host allow-list would refuse a tunnel Host.
     app = server.streamable_http_app(
@@ -118,7 +129,7 @@ def _http_app(settings: Settings, token: str) -> BearerTokenMiddleware:
         host=settings.http_host,
         transport_security=_transport_security(),
     )
-    return BearerTokenMiddleware(app, token)
+    return BearerTokenMiddleware(app)
 
 
 def _transport_security() -> TransportSecuritySettings:
@@ -130,21 +141,6 @@ def _transport_security() -> TransportSecuritySettings:
     allowed. Every other Origin is refused before a session is opened.
     """
     return TransportSecuritySettings(enable_dns_rebinding_protection=False)
-
-
-def _listen_error(settings: Settings) -> str | None:
-    problems: list[str] = []
-    if settings.http_token_error:
-        problems.append(settings.http_token_error)
-    elif settings.http_token is None:
-        problems.append(
-            "CURSOR_MCP_HTTP_TOKEN is not set. The HTTP transport refuses to listen without a bearer token."
-        )
-    if settings.http_bind_error:
-        problems.append(settings.http_bind_error)
-    if not problems:
-        return None
-    return " ".join(problems)
 
 
 def _stderr_log_config() -> dict[str, Any]:
@@ -217,11 +213,12 @@ def _loopback_origin(value: str) -> bool:
     return port is None or 1 <= port <= 65535
 
 
-def _authorization_matches(scope: Scope, expected: str) -> bool:
-    presented = _single_bearer(scope)
-    if presented is None:
-        return False
-    return _tokens_match(presented, expected)
+def bearer_from_headers(headers: Mapping[str, str]) -> str | None:
+    """The single bearer credential in ``headers``, or None when it is missing or not a bearer."""
+    found = [value for key, value in headers.items() if key.lower() == "authorization"]
+    if len(found) != 1:
+        return None
+    return _bearer_value(found[0])
 
 
 def _single_bearer(scope: Scope) -> str | None:
@@ -229,7 +226,10 @@ def _single_bearer(scope: Scope) -> str | None:
     values = [value for name, value in scope.get("headers", ()) if name == b"authorization"]
     if len(values) != 1:
         return None
-    text = values[0].decode("latin-1")
+    return _bearer_value(values[0].decode("latin-1"))
+
+
+def _bearer_value(text: str) -> str | None:
     scheme, separator, rest = text.partition(" ")
     if separator != " " or scheme.lower() != "bearer":
         return None
@@ -237,14 +237,6 @@ def _single_bearer(scope: Scope) -> str | None:
     if token == "" or any(char.isspace() for char in token):
         return None
     return token
-
-
-def _tokens_match(presented: str, expected: str) -> bool:
-    """Compare digests so the check does not return early on a length mismatch."""
-    return hmac.compare_digest(
-        hashlib.sha256(presented.encode("utf-8")).digest(),
-        hashlib.sha256(expected.encode("utf-8")).digest(),
-    )
 
 
 async def _unauthorized(send: Send) -> None:

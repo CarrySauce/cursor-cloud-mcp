@@ -38,9 +38,8 @@ The server reads the process environment only, never a `.env` file. No tool chan
 | `CURSOR_MCP_FORWARD_ENV` | Comma-separated names whose values `forward_env` may pass to an agent, without the value going through a tool argument. |
 | `CURSOR_MCP_DEFAULT_MODEL` | `id` or `id:param=value,...`, used by `cursor_create_agent` without `model_id`. Never applied to a follow-up run. |
 | `CURSOR_MCP_STATE_DIR` | Directory of the local model journal, `~/.local/state/cursor-cloud-mcp` by default; `off` disables it. |
-| `CURSOR_MCP_LOG_LEVEL` | `INFO` by default. Logs go to stderr (HTTP access lines too); they never contain prompts, bodies, the key or the HTTP token, and secret values are masked, in error responses too. |
+| `CURSOR_MCP_LOG_LEVEL` | `INFO` by default. Logs go to stderr (HTTP access lines too); they never contain prompts, bodies, or keys, and secret values are masked, in error responses too. |
 | `CURSOR_MCP_FIXTURE` | `1` replaces the API with simulated responses, for trying the tools without spending. Refused with a real key. |
-| `CURSOR_MCP_HTTP_TOKEN` | Bearer token required by `cursor-cloud-mcp http`. Missing, empty, or unexpanded (`${...}`, `{env:...}`) values refuse to listen. A request without the matching `Authorization: Bearer` token gets HTTP 401. The value is masked and never echoed. |
 | `CURSOR_MCP_HTTP_HOST` | Bind address for the HTTP entrypoint. `127.0.0.1` by default. |
 | `CURSOR_MCP_HTTP_PORT` | TCP port for the HTTP entrypoint. `8000` by default. |
 
@@ -49,15 +48,13 @@ The server reads the process environment only, never a `.env` file. No tool chan
 Stdio stays the default (`cursor-cloud-mcp` with no arguments). To let a client that connects by URL drive the same sessions, start the Streamable HTTP transport. It is the current MCP HTTP transport (one endpoint, `POST`, and `GET` with `text/event-stream` where the negotiated revision uses a server stream). The legacy SSE-only transport is not served.
 
 ```bash
-export CURSOR_API_KEY
-export CURSOR_MCP_HTTP_TOKEN          # the bearer token; the process reads the environment only
 export CURSOR_MCP_ALLOW_WRITES=0
 cursor-cloud-mcp http                 # or: uv run cursor-cloud-mcp http
 ```
 
-The server listens on `127.0.0.1:8000` unless `CURSOR_MCP_HTTP_HOST` and `CURSOR_MCP_HTTP_PORT` say otherwise. The MCP endpoint is `http://127.0.0.1:8000/mcp`. stdout stays empty; logs go to stderr.
+Stdio reads `CURSOR_API_KEY` from the process environment. HTTP does not. The server listens on `127.0.0.1:8000` unless `CURSOR_MCP_HTTP_HOST` and `CURSOR_MCP_HTTP_PORT` say otherwise. The MCP endpoint is `http://127.0.0.1:8000/mcp`. stdout stays empty; logs go to stderr.
 
-A client sends `Authorization: Bearer <token>` on every request, with `<token>` equal to `CURSOR_MCP_HTTP_TOKEN`. `POST` carries JSON-RPC. A handshake-era session (`2025-11-25` and earlier) also opens `GET` on that URL with `Accept: text/event-stream` for server-initiated messages. Point a Grok chat, or any other Streamable HTTP client, at the endpoint:
+A client sends its Cursor API key on every request as `Authorization: Bearer <cursor-api-key>`. That value is the key for the upstream calls that request makes, and the next request may carry a different one. `POST` carries JSON-RPC. A handshake-era session (`2025-11-25` and earlier) also opens `GET` on that URL with `Accept: text/event-stream` for server-initiated messages. Point a Grok chat, or any other Streamable HTTP client, at the endpoint:
 
 ```json
 {
@@ -65,7 +62,7 @@ A client sends `Authorization: Bearer <token>` on every request, with `<token>` 
     "cursor_cloud": {
       "url": "http://127.0.0.1:8000/mcp",
       "headers": {
-        "Authorization": "Bearer <token>"
+        "Authorization": "Bearer <cursor-api-key>"
       }
     }
   }
@@ -74,7 +71,7 @@ A client sends `Authorization: Bearer <token>` on every request, with `<token>` 
 
 The client timeout stays at least 100 seconds, as for stdio. A request may omit `Origin`. `http://localhost`, `http://127.0.0.1`, and `http://[::1]` (and `https` on those hosts), with or without a port, are accepted. Any other `Origin` is refused with HTTP 403 before a session is opened. The `Host` header is not limited to loopback, so a reverse proxy can keep the public name. Setting `CURSOR_MCP_HTTP_HOST` beyond loopback accepts connections from other machines: anyone who can reach the port and the token can call the tools, including paid ones when writes are enabled.
 
-Without the token the process exits before it listens and names `CURSOR_MCP_HTTP_TOKEN` on stderr. A request with a missing or different token gets HTTP 401 and `{"error":"unauthorized","message":"Bearer token is missing or rejected."}`. The body and the logs do not contain the presented credential or the configured token, and no MCP session is opened.
+A request with no bearer gets HTTP 401 and `{"error":"unauthorized","message":"Bearer token is missing."}`. The body and the logs do not contain the credential, and no MCP session is opened. The key is masked through the same redaction path as `CURSOR_API_KEY`.
 
 ## Tools
 
@@ -134,7 +131,7 @@ Private conventions (default model, caps, naming) go in `references/field-notes.
 uv sync
 uv run pytest       # never calls Cursor
 uv run cursor-cloud-mcp
-uv run cursor-cloud-mcp http    # Streamable HTTP; requires CURSOR_MCP_HTTP_TOKEN
+uv run cursor-cloud-mcp http    # Streamable HTTP; the request bearer is the Cursor key
 ```
 
 Releases: `__version__` in `src/cursor_cloud_mcp/__init__.py` is the only version number; pushing the tag `v<version>` tests, builds and publishes to PyPI through Trusted Publishing.

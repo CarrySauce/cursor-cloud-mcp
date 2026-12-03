@@ -154,15 +154,13 @@ To allow creation, follow-up runs, cancellation and archiving, set `CURSOR_MCP_A
 Use this when the client connects by URL instead of launching a process. Same tools, same guards, same 100 second client timeout. The server reads the process environment only.
 
 ```bash
-export CURSOR_API_KEY
-export CURSOR_MCP_HTTP_TOKEN
 export CURSOR_MCP_ALLOW_WRITES=0
 cursor-cloud-mcp http
 ```
 
 From a development checkout the command is `uv run cursor-cloud-mcp http`. The process listens on `127.0.0.1` port `8000` unless `CURSOR_MCP_HTTP_HOST` and `CURSOR_MCP_HTTP_PORT` override that. The endpoint is `http://127.0.0.1:8000/mcp`. Logs go to stderr. stdout stays empty (stdio is the mode that writes MCP bytes there).
 
-`CURSOR_MCP_HTTP_TOKEN` is the bearer token. It must be one line of printable ASCII with no spaces. An empty value, or an unexpanded `${...}` or `{env:...}`, makes the process exit before it listens. The client sends it on every request:
+Do not set `CURSOR_API_KEY` for this process. Stdio is the entrypoint that reads it. On HTTP, the Cursor key is the `Authorization: Bearer` value of each request, used only for the upstream calls that request makes. The host does not store a shared token. The client sends the key on every request:
 
 ```json
 {
@@ -170,16 +168,16 @@ From a development checkout the command is `uv run cursor-cloud-mcp http`. The p
     "cursor_cloud": {
       "url": "http://127.0.0.1:8000/mcp",
       "headers": {
-        "Authorization": "Bearer <token>"
+        "Authorization": "Bearer <cursor-api-key>"
       }
     }
   }
 }
 ```
 
-`<token>` is that variable's value, stored in the client, not written into this repository. `POST` is the JSON-RPC channel. A handshake-era session (protocol `2025-11-25` and earlier) also sends `GET` to the same URL with `Accept: text/event-stream` for server-initiated messages. Protocol `2026-07-28` keeps SSE on the `POST` when a response must stream. Omit `Origin`, or send `http://localhost`, `http://127.0.0.1`, or `http://[::1]` (any port, `https` included). Any other `Origin` is HTTP 403 and opens no session. A reverse proxy may keep its public `Host`; that header is not limited to loopback.
+`<cursor-api-key>` is the caller's Cursor key, stored in the client, not written into this repository or the server environment. `POST` is the JSON-RPC channel. A handshake-era session (protocol `2025-11-25` and earlier) also sends `GET` to the same URL with `Accept: text/event-stream` for server-initiated messages. Protocol `2026-07-28` keeps SSE on the `POST` when a response must stream. Omit `Origin`, or send `http://localhost`, `http://127.0.0.1`, or `http://[::1]` (any port, `https` included). Any other `Origin` is HTTP 403 and opens no session. A reverse proxy may keep its public `Host`; that header is not limited to loopback.
 
-A missing or different bearer token gets HTTP 401 and `{"error":"unauthorized","message":"Bearer token is missing or rejected."}`. The response and the logs do not include the presented credential or the configured token, and no session is opened. Binding `CURSOR_MCP_HTTP_HOST` beyond loopback lets other machines connect: anyone who can reach the port and the token can call the tools, including paid ones when writes are enabled.
+A missing bearer gets HTTP 401 and `{"error":"unauthorized","message":"Bearer token is missing."}`. The response and the logs do not include the credential, and no session is opened. A bearer that Cursor rejects surfaces as that call's tool error, and the value is masked. Binding `CURSOR_MCP_HTTP_HOST` beyond loopback lets other machines connect: anyone who can reach the port and present a key can call the tools, including paid ones when writes are enabled.
 
 The stdio fragments below are unchanged. They run `cursor-cloud-mcp` with no arguments.
 
@@ -389,8 +387,7 @@ A client that cuts off before 95 seconds may abandon a creation that was already
 
 ## Troubleshooting
 
-- The HTTP process exits at once and names `CURSOR_MCP_HTTP_TOKEN`: the variable is missing, empty, or still an unexpanded `${...}` or `{env:...}`. Nothing is listening. Set it in the process environment and start `cursor-cloud-mcp http` again.
-- HTTP 401 from the MCP endpoint: the request has no `Authorization: Bearer` header, or the token does not match `CURSOR_MCP_HTTP_TOKEN`. The body does not repeat the token.
+- HTTP 401 from the MCP endpoint: the request has no `Authorization: Bearer` header. The body does not repeat a credential. The Cursor key is that header's value, not `CURSOR_API_KEY` and not a host token.
 - The tools are listed but every call says the key is missing: `CURSOR_API_KEY` is not in the MCP process environment. The repository's `.env` is not read.
 - The key appears as not interpolated: the value is still `${CURSOR_API_KEY}` or `{env:CURSOR_API_KEY}`.
 - A mutation answers `READ_ONLY`: `CURSOR_MCP_ALLOW_WRITES` is not exactly `1`, or the client was not restarted.
